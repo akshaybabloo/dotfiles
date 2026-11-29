@@ -23,60 +23,60 @@ function _loading() {
     local sp="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     local i=0
     local start_time=$(date +%s)
-    
+
     # Color codes
     local GREEN='\033[0;32m'
     local RED='\033[0;31m'
     local NC='\033[0m'
-    
+
     # Trap to ensure cursor is restored
     trap 'tput cnorm 2>/dev/null; trap - RETURN INT TERM' RETURN INT TERM
-    
+
     # Hide cursor
     tput civis 2>/dev/null
-    
+
     # Validate PID
     if ! [[ "$pid" =~ ^[0-9]+$ ]]; then
         echoerr "Invalid process ID: $pid"
         tput cnorm 2>/dev/null
         return 1
     fi
-    
+
     # Check if process exists
     if ! kill -0 "$pid" 2>/dev/null; then
         echoerr "Process $pid does not exist"
         tput cnorm 2>/dev/null
         return 1
     fi
-    
+
     # Show message and spinner
     printf "%s " "$message"
-    
+
     # Spin until process completes
     while kill -0 "$pid" 2>/dev/null; do
         printf "\b%s" "${sp:$i:1}"
         i=$(( (i + 1) % ${#sp} ))
         sleep 0.1
     done
-    
+
     # Calculate elapsed time
     local end_time=$(date +%s)
     local elapsed=$((end_time - start_time))
-    
+
     # Wait for the process and get its exit status
     wait "$pid" 2>/dev/null
     local exit_status=$?
-    
+
     # Clear spinner and show result with time
     if [[ $exit_status -eq 0 ]]; then
         printf "\b${GREEN}✓${NC} (${elapsed}s)\n"
     else
         printf "\b${RED}✗${NC} (${elapsed}s)\n"
     fi
-    
+
     # Restore cursor
     tput cnorm 2>/dev/null
-    
+
     return $exit_status
 }
 
@@ -231,7 +231,7 @@ function targz() {
 function server() {
     local path="${1:-.}"
     local port="${2:-52600}"
-    
+
     sleep 1 && open "http://localhost:${port}/" &
 
     # Check if Caddy server is installed
@@ -507,7 +507,7 @@ function wrap_text() {
     local text=$1
     local width=${2:-80}
     local indent=${3:-0}
-    
+
     if command -v fold &> /dev/null; then
         echo "$text" | fold -s -w "$width" | awk -v indent="$indent" 'NR>1 {printf "%*s", indent, ""} {print}'
     else
@@ -762,6 +762,115 @@ function fif() {
         --preview 'rg --smart-case --pretty --context 5 -e "$FIF_PATTERN" -- {}'
 }
 
+## `fsd` shows a summary of Docker storage and the usage of each container and volume.
+## Writable size is unique container data; virtual size includes its shared image layers.
+## Usage: `fsd`
+function fsd() {
+    if ! command -v docker &> /dev/null; then
+        echoerr "fsd requires Docker to be installed."
+        return 1
+    fi
+
+    local overview
+    if ! overview=$(docker system df 2> /dev/null); then
+        echoerr "Cannot read Docker storage. Is the Docker daemon running and accessible?"
+        return 1
+    fi
+
+    local -a container_ids=() container_names=() container_states=() container_sizes=()
+    local -a volume_names=() volume_paths=() volume_containers=() volume_sizes=()
+    local id name state size writable virtual vol_name vol_path vol_size volume_display
+    local i j state_colour
+    local needs_sudo=false
+    local bold='' dim='' cyan='' green='' yellow='' red='' reset=''
+
+    if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+        bold=$'\033[1m'
+        dim=$'\033[2m'
+        cyan=$'\033[36m'
+        green=$'\033[32m'
+        yellow=$'\033[33m'
+        red=$'\033[31m'
+        reset=$'\033[0m'
+    fi
+
+    while IFS=$'\t' read -r id name state size; do
+        [[ -z $id ]] && continue
+        container_ids+=("$id")
+        container_names+=("$name")
+        container_states+=("$state")
+        container_sizes+=("$size")
+
+        while IFS=$'\t' read -r vol_name vol_path; do
+            [[ -z $vol_name ]] && continue
+            volume_names+=("$vol_name")
+            volume_paths+=("$vol_path")
+            volume_containers+=("${#container_ids[@]}")
+
+            if vol_size=$(du -sh "$vol_path" 2> /dev/null | awk 'NR == 1 {print $1}'); [[ -n $vol_size ]]; then
+                volume_sizes+=("$vol_size")
+            else
+                volume_sizes+=("")
+                needs_sudo=true
+            fi
+        done < <(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$id")
+    done < <(docker ps -a -s --format '{{.ID}}{{"\t"}}{{.Names}}{{"\t"}}{{.State}}{{"\t"}}{{.Size}}')
+
+    # Gather volume permissions once so a password prompt cannot interrupt the formatted output.
+    if [[ $needs_sudo == true ]]; then
+        if ! command -v sudo &> /dev/null || ! sudo -v; then
+            echoerr "Some volume sizes could not be read without elevated permissions."
+        else
+            for i in "${!volume_names[@]}"; do
+                [[ -n ${volume_sizes[i]} ]] && continue
+                volume_sizes[i]=$(sudo du -sh "${volume_paths[i]}" 2> /dev/null | awk 'NR == 1 {print $1}')
+            done
+        fi
+    fi
+
+    printf '\n%s%sDocker storage overview%s\n' "$bold" "$cyan" "$reset"
+    printf '%s\n' "$overview"
+
+    printf '\n%s%sContainers (%d)%s\n' "$bold" "$cyan" "${#container_ids[@]}" "$reset"
+    printf '%s%-25s %-13s %-10s %-11s %s%s\n' \
+        "$bold" "NAME" "ID" "STATE" "WRITABLE" "VIRTUAL" "$reset"
+    for i in "${!container_ids[@]}"; do
+        size=${container_sizes[i]}
+        if [[ $size =~ ^(.*)\ \(virtual\ (.*)\)$ ]]; then
+            writable=${BASH_REMATCH[1]}
+            virtual=${BASH_REMATCH[2]}
+        else
+            writable=$size
+            virtual="-"
+        fi
+
+        case ${container_states[i]} in
+            running|restarting|paused) state_colour=$green ;;
+            exited|dead) state_colour=$red ;;
+            *) state_colour=$yellow ;;
+        esac
+
+        printf '%s%-25.25s%s %s%-13.12s%s %s%-10.10s%s %-11.11s %s\n' \
+            "$cyan" "${container_names[i]}" "$reset" \
+            "$dim" "${container_ids[i]}" "$reset" \
+            "$state_colour" "${container_states[i]}" "$reset" \
+            "$writable" "$virtual"
+
+        for j in "${!volume_names[@]}"; do
+            [[ ${volume_containers[j]} -ne $((i + 1)) ]] && continue
+            volume_display=${volume_names[j]}
+            if [[ $volume_display =~ ^[[:xdigit:]]{64}$ ]]; then
+                volume_display="${volume_display:0:12}… (anonymous)"
+            fi
+            printf '  %s└─%s %s%-48s%s %s%s%s\n' \
+                "$dim" "$reset" "$cyan" "$volume_display" "$reset" \
+                "$yellow" "${volume_sizes[j]:-unavailable}" "$reset"
+        done
+    done
+
+    printf '\n%sWritable is container-only data; virtual includes shared image layers.%s\n' "$dim" "$reset"
+}
+
 ## h2: WSL-Specific Functions
 
 ## `pww` similar to `pw` but from wsl
@@ -833,7 +942,7 @@ function sd() {
     # Validate all targets exist and aren't symlinks
     local invalid_targets=()
     local symlink_targets=()
-    
+
     for target in "${targets[@]}"; do
         if [[ ! -e "$target" ]]; then
             invalid_targets+=("$target")
@@ -841,7 +950,7 @@ function sd() {
             symlink_targets+=("$target")
         fi
     done
-    
+
     # Report errors for invalid targets
     if [[ ${#invalid_targets[@]} -gt 0 ]]; then
         echoerr "Error: The following targets were not found:"
@@ -850,7 +959,7 @@ function sd() {
         done
         return 1
     fi
-    
+
     # Report errors for symlinks
     if [[ ${#symlink_targets[@]} -gt 0 ]]; then
         echoerr "Error: The following targets are symbolic links. Remove them with 'rm' instead:"
@@ -871,13 +980,13 @@ function sd() {
         done
         echo "This operation is IRREVERSIBLE and will overwrite the data $passes time(s)."
         read -p "Continue? [Y/n]: " confirmation
-        
+
         # Default to Y if empty (just Enter pressed)
         confirmation=${confirmation:-Y}
-        
+
         # Convert to lowercase for comparison
         confirmation=$(echo "$confirmation" | tr '[:upper:]' '[:lower:]')
-        
+
         if [[ "$confirmation" != "y" && "$confirmation" != "yes" ]]; then
             echo "Operation cancelled."
             return 0
@@ -887,39 +996,39 @@ function sd() {
     # Process each target
     local failed_targets=()
     local success_count=0
-    
+
     for target in "${targets[@]}"; do
         local sudo_cmd
         sudo_cmd=$(sudo_if_needed "$target")
-        
+
         # If it's a directory, use find to securely delete all files within it
         if [[ -d "$target" ]]; then
             echo "Securely deleting files in directory: $target"
-            
+
             # Count files for progress indication
             local file_count
             file_count=$(find "$target" -type f | wc -l)
-            
+
             if [[ $file_count -eq 0 ]]; then
                 echo "No files to shred in directory."
             else
                 echo "Shredding $file_count file(s) with $passes overwrite pass(es)..."
-                
+
                 # Shred all files: -n (passes), -v (verbose), -z (zero), -u (remove)
                 $sudo_cmd find "$target" -type f -exec shred -n "$passes" -vzu {} \;
                 local exit_code=$?
-                
+
                 if [[ $exit_code -ne 0 ]]; then
                     echoerr "Error: Failed to shred some files in '$target' (exit code $exit_code)"
                     failed_targets+=("$target")
                     continue
                 fi
             fi
-            
+
             # Remove the empty directory structure
             echo "Removing directory structure..."
             $sudo_cmd rm -rf "$target"
-            
+
             if [[ $? -eq 0 ]]; then
                 echo "Successfully deleted: $target"
                 ((success_count++))
@@ -932,7 +1041,7 @@ function sd() {
             echo "Securely deleting file: $target"
             $sudo_cmd shred -n "$passes" -vzu "$target"
             local exit_code=$?
-            
+
             if [[ $exit_code -eq 0 ]]; then
                 echo "Successfully deleted: $target"
                 ((success_count++))
@@ -942,11 +1051,11 @@ function sd() {
             fi
         fi
     done
-    
+
     # Summary
     echo ""
     echo "Summary: Successfully deleted $success_count of ${#targets[@]} item(s)"
-    
+
     if [[ ${#failed_targets[@]} -gt 0 ]]; then
         echoerr "Failed to delete ${#failed_targets[@]} item(s):"
         for target in "${failed_targets[@]}"; do
@@ -954,7 +1063,7 @@ function sd() {
         done
         return 1
     fi
-    
+
     return 0
 }
 
@@ -1350,7 +1459,7 @@ function _7zx_one() {
         echoerr "7-Zip will automatically use all parts."
         return 1
     fi
-    
+
     if [[ "$base_name" =~ \.part([0-9]+)\.rar$ ]] && [[ "${BASH_REMATCH[1]}" != "1" ]] && [[ "${BASH_REMATCH[1]}" != "01" ]]; then
         echoerr "Error: You're trying to extract part ${BASH_REMATCH[1]} of a multi-part RAR archive."
         echoerr "Please extract the first part instead (part1.rar or part01.rar)."
@@ -1437,9 +1546,9 @@ function _7zx_one() {
     fi
 
     mkdir -p "$dir_name"
-    
+
     echo "Extracting '$file_name' to '$dir_name/'..."
-    
+
     # Detect encryption: archives with encrypted headers fail to list (exit code 2),
     # otherwise look for encrypted entries in the technical listing
     local listing exit_code
@@ -1972,13 +2081,13 @@ function dotu() {
     local current_dir repo_dir current_hash remote_hash
     current_dir=$(pwd)
     repo_dir=$(_whereami)
-    
+
     # Check if repo directory exists
     if [[ ! -d "$repo_dir" ]]; then
         echoerr "Repository directory not found: $repo_dir"
         return 1
     fi
-    
+
     cd "$repo_dir" || {
         echoerr "Failed to change to repository directory"
         return 1
@@ -2003,7 +2112,7 @@ function dotu() {
     (git fetch origin main 2>/dev/null) &
     local fetch_pid=$!
     _loading "$fetch_pid" "Checking for updates"
-    
+
     # Wait for fetch to complete
     if ! wait "$fetch_pid"; then
         echoerr "Failed to fetch updates. Check your network connection."
@@ -2031,7 +2140,7 @@ function dotu() {
         (git pull --quiet origin main) &
         local pull_pid=$!
         _loading "$pull_pid" "Downloading updates"
-        
+
         # Wait for pull to complete
         if ! wait "$pull_pid"; then
             echoerr "Failed to pull updates. You may have merge conflicts."
@@ -2056,7 +2165,7 @@ function dotu() {
     fi
 
     cd "$current_dir"
-    
+
     # Reload shell configuration if reload function exists
     if command -v reload &>/dev/null; then
         echo "Reloading shell configuration..."
@@ -2064,7 +2173,7 @@ function dotu() {
     else
         _blueText "Please restart your shell or run: source ~/.bashrc"
     fi
-    
+
     return 0
 }
 
@@ -2510,4 +2619,3 @@ function dotls() {
     echo ""
     unset -f _dotls_render
 }
-
